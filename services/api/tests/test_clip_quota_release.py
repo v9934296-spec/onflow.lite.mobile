@@ -7,7 +7,7 @@ reserve / finalize / release contract, including its idempotency.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -300,3 +300,72 @@ def test_released_bonus_credit_is_returned_to_the_user(
 
     after = client.get("/api/v1/account/quota", headers=headers).json()
     assert after["bonus_analyses"] == before["bonus_analyses"], (before, after)
+
+
+@pytest.mark.asyncio
+async def test_startup_resume_missing_upload_refunds_bonus_and_fails_v1_clip(
+    client: TestClient,
+) -> None:
+    """Restart recovery must not leave a paid credit spent on a missing upload."""
+    from sqlmodel import Session
+
+    from app.core.database import get_engine
+    from app.main import _resume_interrupted_jobs
+    from app.models import ClipModel
+
+    user_id, _headers = _free_user(client, "resume-missing-bonus@onflow.test")
+    identity = client.app.state.db
+    identity.add_bonus_analyses(user_id, 1)
+    assert identity.try_consume_one_bonus(user_id) is True
+    assert identity.get_bonus_analyses(user_id) == 0
+
+    now = datetime.now(timezone.utc)
+    job_id = "resume-missing-bonus"
+    storage_key = f"clips/{user_id}/{job_id}.mp4"
+    client.app.state.repo.create(
+        ClipJobRecord(
+            id=job_id,
+            user_id=user_id,
+            status="processing",
+            created_at=now - timedelta(minutes=5),
+            updated_at=now - timedelta(minutes=5),
+            input_reference=f"storage:{storage_key}",
+            failure_reason=None,
+            result_json=None,
+            clip_label="kickflip",
+            tier="free",
+            clip_metadata={"v1_clip_id": job_id},
+            quota_source="bonus",
+            claim_token="stale-claim",
+            claimed_at=now - timedelta(minutes=5),
+            lease_expires_at=now - timedelta(minutes=1),
+            attempt_number=1,
+        )
+    )
+    with Session(get_engine()) as db:
+        db.add(
+            ClipModel(
+                id=job_id,
+                user_id=user_id,
+                storage_key=storage_key,
+                storage_url="",
+                upload_status="analyzing",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        db.commit()
+
+    await _resume_interrupted_jobs(client.app)
+
+    job = client.app.state.repo.get(job_id)
+    assert job is not None
+    assert job.status == "failed"
+    assert job.failure_reason == "upload_missing"
+    assert job.quota_source == "bonus_refunded"
+    assert identity.get_bonus_analyses(user_id) == 1
+
+    with Session(get_engine()) as db:
+        clip = db.get(ClipModel, job_id)
+        assert clip is not None
+        assert clip.upload_status == "failed"

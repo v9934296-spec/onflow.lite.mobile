@@ -18,6 +18,7 @@ from app.core.config import get_settings
 from app.core.database import create_db_tables, get_engine
 from app.core.logging import RequestIdMiddleware, setup_logging
 from app.core.rate_limit import _retry_after_seconds
+from app.domain.clip_job import ClipJobRecord
 
 setup_logging()
 
@@ -117,8 +118,9 @@ async def _resume_interrupted_jobs(app: FastAPI) -> None:
                 if not await storage.exists(storage_key):
                     rec = repo.get(job.id)
                     if rec and rec.status in ("pending", "processing"):
-                        rec.with_status("failed", failure_reason="upload_missing")
-                        repo.update(rec)
+                        _fail_resumable_job_and_release_quota(
+                            app, rec, reason="upload_missing"
+                        )
                     logger.warning("resume: storage key missing job_id=%s", job.id)
                     continue
                 await enqueue_clip_job(
@@ -135,9 +137,36 @@ async def _resume_interrupted_jobs(app: FastAPI) -> None:
             # Legacy local upload — mark failed
             rec = repo.get(job.id)
             if rec and rec.status in ("pending", "processing"):
-                rec.with_status("failed", failure_reason="upload_missing")
-                repo.update(rec)
+                _fail_resumable_job_and_release_quota(app, rec, reason="upload_missing")
             logger.warning("resume: legacy ref gone job_id=%s ref=%s", job.id, ref)
+
+
+def _fail_resumable_job_and_release_quota(
+    app: FastAPI, job: ClipJobRecord, *, reason: str
+) -> None:
+    """Mark a restart-recovered job failed without leaving a spent analysis behind."""
+    from app.services.clip_quota import begin_quota_release, settle_quota_release
+    from app.services.clip_v1_pipeline import sync_v1_clip_from_job_result
+
+    repo: ClipJobRepository = app.state.repo
+    release = begin_quota_release(job)
+    job.with_status("failed", failure_reason=reason)
+    repo.update(job)
+    settle_quota_release(
+        app.state.db,
+        job.user_id,
+        release,
+        job_id=job.id,
+        reason=reason,
+    )
+    try:
+        sync_v1_clip_from_job_result(job.id, None, failed=True)
+    except Exception:
+        logger.warning(
+            "resume: failed to sync V1 clip failure job_id=%s",
+            job.id,
+            exc_info=True,
+        )
 
 
 @asynccontextmanager
